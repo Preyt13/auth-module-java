@@ -8,26 +8,23 @@ import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.security.Keys;
-import org.springframework.beans.factory.annotation.Autowired;
+import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
-import java.util.Date;
-import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 import java.util.function.Function;
 
 @Service
+@RequiredArgsConstructor 
 public class JwtService {
 
-    // ---------- Injected repository for refresh-token persistence ----------
-    @Autowired
-    private RefreshTokenRepository refreshTokenRepository;
+    private final RefreshTokenRepository refreshTokenRepository; 
 
     @Value("${jwt.secret}")
     private String secret;
@@ -46,7 +43,6 @@ public class JwtService {
     public String generateAccessToken(String username, Map<String, Object> extraClaims) {
         return buildToken(username, extraClaims, accessTokenExpiry);
     }
-
     public String generateAccessToken(String username) {
         return generateAccessToken(username, Map.of());
     }
@@ -55,22 +51,26 @@ public class JwtService {
     public String generateRefreshToken(String username, Map<String, Object> extraClaims) {
         return buildToken(username, extraClaims, refreshTokenExpiry);
     }
-
     public String generateRefreshToken(String username) {
         return generateRefreshToken(username, Map.of());
     }
 
     // ---------------- CORE BUILDER ----------------
     private String buildToken(String username, Map<String, Object> extraClaims, long expiryMinutes) {
-        if (extraClaims == null) {
-            extraClaims = Map.of(); // avoid NPE
+        // Use a modifiable map and ensure a unique JTI to prevent hash collisions
+        Map<String, Object> claims = new HashMap<>();
+        if (extraClaims != null) {
+            claims.putAll(extraClaims);
         }
+        // CRITICAL: Added a unique identifier to prevent identical tokens
+        claims.putIfAbsent("jti", UUID.randomUUID().toString());
+
         long now = System.currentTimeMillis();
         Date issuedAt = new Date(now);
-        Date expiration = new Date(now + expiryMinutes * 60_000); // convert minutes to ms
+        Date expiration = new Date(now + (expiryMinutes * 60_000L));
 
         return Jwts.builder()
-                .claims(extraClaims)
+                .claims(claims)
                 .subject(username)
                 .issuedAt(issuedAt)
                 .expiration(expiration)
@@ -82,31 +82,26 @@ public class JwtService {
     public String extractUsername(String token) {
         return extractClaim(token, Claims::getSubject);
     }
-
     public <T> T extractClaim(String token, Function<Claims, T> claimsResolver) {
         Claims claims = extractAllClaims(token);
         return claimsResolver.apply(claims);
     }
-
     public boolean isTokenValid(String token, String expectedUsername) {
         try {
             String username = extractUsername(token);
             return username.equals(expectedUsername) && !isTokenExpired(token);
         } catch (ExpiredJwtException e) {
-            return false; // token expired
+            return false;
         } catch (Exception e) {
-            return false; // malformed or invalid
+            return false;
         }
     }
-
     private boolean isTokenExpired(String token) {
         return extractExpiration(token).before(new Date());
     }
-
     private Date extractExpiration(String token) {
         return extractClaim(token, Claims::getExpiration);
     }
-
     private Claims extractAllClaims(String token) {
         return Jwts.parser()
                 .verifyWith(getSigningKey())
@@ -120,10 +115,20 @@ public class JwtService {
     // =========================
 
     /**
-     * Create a refresh token for the given user, persist a HASH of it and return the RAW token.
-     * Caller is responsible for setting this raw token in an HttpOnly cookie (recommended).
+     * Revokes ALL active refresh tokens for a user. Enforces "one active token" policy.
      */
+    @Transactional
+    public void revokeAllUserRefreshTokens(User user) {
+        List<RefreshToken> activeUserTokens = refreshTokenRepository.findAllByUserAndRevokedFalse(user);
+        activeUserTokens.forEach(token -> token.setRevoked(true));
+        refreshTokenRepository.saveAll(activeUserTokens);
+    }
+
+    @Transactional
     public String createRefreshTokenForUser(User user) {
+        // ENFORCE "ONE TOKEN" STRATEGY: Revoke all existing tokens first
+        revokeAllUserRefreshTokens(user);
+
         String rawRefresh = generateRefreshToken(user.getUsername());
         String hash = hashToken(rawRefresh);
 
@@ -142,29 +147,23 @@ public class JwtService {
         return rawRefresh;
     }
 
-    /**
-     * Validate the raw refresh token (signature/expiry via JJWT) and ensure a matching DB record exists,
-     * is not revoked and not expired. Returns the DB entity if valid.
-     */
     public Optional<RefreshToken> validateRefreshToken(String rawToken) {
         try {
-            // Verify signature & expiry (parseSignedClaims will throw on invalid/expired)
+            // JJWT validates signature and expiry. Throws ExpiredJwtException if expired.
             Claims claims = Jwts.parser()
                     .verifyWith(getSigningKey())
                     .build()
                     .parseSignedClaims(rawToken)
                     .getPayload();
 
-            // Hash raw token and find DB record
             String hash = hashToken(rawToken);
             Optional<RefreshToken> dbOpt = refreshTokenRepository.findByTokenHash(hash);
             if (dbOpt.isEmpty()) return Optional.empty();
 
             RefreshToken dbToken = dbOpt.get();
 
-            // DB-level checks
+            // DB-level checks (JJWT already checked expiry)
             if (dbToken.isRevoked()) return Optional.empty();
-            if (dbToken.getExpiresAt().isBefore(Instant.now())) return Optional.empty();
 
             // Subject must match user
             String subject = claims.getSubject();
@@ -178,12 +177,17 @@ public class JwtService {
         }
     }
 
-    /**
-     * Rotate the provided DB refresh token: create a new token, persist it, mark the old token revoked and set replacedBy.
-     * Returns the raw new refresh token (so the controller can set it in cookie).
-     */
+    @Transactional
     public String rotateRefreshToken(RefreshToken oldToken) {
-        User user = oldToken.getUser();
+        // Load the token with its relationships to avoid LazyInitializationException
+        RefreshToken managedOldToken = refreshTokenRepository.findByTokenHashWithReplacement(oldToken.getTokenHash())
+                .orElseThrow(() -> new JwtException("Token not found during rotation"));
+
+        User user = managedOldToken.getUser();
+
+        // ENFORCE "ONE TOKEN" STRATEGY: Revoke all existing tokens (including the current one) before creating a new one.
+        revokeAllUserRefreshTokens(user);
+
         String newRaw = generateRefreshToken(user.getUsername());
         String newHash = hashToken(newRaw);
 
@@ -200,16 +204,14 @@ public class JwtService {
 
         refreshTokenRepository.save(newToken);
 
-        oldToken.setRevoked(true);
-        oldToken.setReplacedBy(newToken.getId());
-        refreshTokenRepository.save(oldToken);
+        // Link the old token to the new one for audit purposes
+        managedOldToken.setReplacedByToken(newToken); 
+        managedOldToken.setRevoked(true); 
+        refreshTokenRepository.save(managedOldToken);
 
         return newRaw;
     }
 
-    /**
-     * Revoke a refresh token (mark revoked).
-     */
     public void revokeRefreshToken(RefreshToken token) {
         token.setRevoked(true);
         refreshTokenRepository.save(token);
@@ -232,6 +234,3 @@ public class JwtService {
         }
     }
 }
-
-
-

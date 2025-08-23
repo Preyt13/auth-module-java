@@ -44,21 +44,21 @@ public class CustomUserDetails implements UserDetails {
 
     @Override
     public boolean isAccountNonExpired() {
-        return true; // implement logic if needed
+        return true;
     }
 
     @Override
     public boolean isAccountNonLocked() {
-        return true; // implement logic if needed
+        return true;
     }
 
     @Override
     public boolean isCredentialsNonExpired() {
-        return true; // implement logic if needed
+        return true;
     }
 
     @Override
     public boolean isEnabled() {
-        return true; // implement logic if needed
+        return true; 
     }
 }

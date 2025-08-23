@@ -2,12 +2,15 @@ package com.auth_module.entity;
 
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.annotations.UuidGenerator;
+
 import java.time.Instant;
 import java.util.UUID;
 
 @Entity
 @Table(name = "refresh_tokens", indexes = {
-        @Index(columnList = "token_hash", name = "idx_refresh_token_hash")
+        @Index(columnList = "token_hash", name = "idx_refresh_token_hash", unique = true),
+        @Index(columnList = "user_id", name = "idx_refresh_token_user_id")
 })
 @Getter
 @Setter
@@ -17,7 +20,7 @@ import java.util.UUID;
 public class RefreshToken {
 
     @Id
-    @GeneratedValue
+    @UuidGenerator
     @Column(name = "id", columnDefinition = "uuid", updatable = false, nullable = false)
     private UUID id;
 
@@ -26,7 +29,7 @@ public class RefreshToken {
     private User user;
 
     @Column(name = "token_hash", nullable = false, length = 128, unique = true)
-    private String tokenHash; // SHA-256 hex of token
+    private String tokenHash;
 
     @Column(name = "issued_at", nullable = false)
     private Instant issuedAt;
@@ -35,11 +38,13 @@ public class RefreshToken {
     private Instant expiresAt;
 
     @Column(name = "revoked", nullable = false)
+    @Builder.Default
     private boolean revoked = false;
 
-    @Column(name = "replaced_by", columnDefinition = "uuid")
-    private UUID replacedBy;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "replaced_by_token_id")
+    private RefreshToken replacedByToken;
 
     @Version
-    private Long version; // add for optimistic locking
+    private Long version;
 }
